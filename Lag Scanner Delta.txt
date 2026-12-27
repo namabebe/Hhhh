@@ -1,0 +1,685 @@
+local ok, fatalErr = xpcall(function()
+	local TOP_LIMIT = 15
+	local TOP_SUB = 10
+
+	local Players = game:GetService("Players")
+	local Lighting = game:GetService("Lighting")
+	local RunService = game:GetService("RunService")
+	local Stats = game:GetService("Stats")
+	local StarterGui = game:GetService("StarterGui")
+	local LocalPlayer = Players and Players.LocalPlayer
+
+	-- ===== 1. ĐO FPS, FRAME TIME, PING, RAM =====
+	local frameTimes = {}
+	local frames = 0
+	local conn = RunService.RenderStepped:Connect(function(dt)
+		frames += 1
+		if type(dt) == "number" then
+			table.insert(frameTimes, dt * 1000)
+		end
+	end)
+	task.wait(1)
+	if conn then conn:Disconnect() end
+
+	local fps = frames
+	local avgMs, minMs, maxMs = 0, math.huge, 0
+	if #frameTimes > 0 then
+		local sum = 0
+		for _, ms in ipairs(frameTimes) do
+			sum += ms
+			if ms < minMs then minMs = ms end
+			if ms > maxMs then maxMs = ms end
+		end
+		avgMs = sum / #frameTimes
+	else
+		minMs = 0
+	end
+
+	local ping = "N/A"
+	pcall(function()
+		local dp = Stats.Network.ServerStatsItem["Data Ping"]
+		if dp then ping = string.format("%d ms", math.floor(dp:GetValue())) end
+	end)
+
+	local totalMem = 0
+	pcall(function()
+		local m = Stats:GetTotalMemoryUsageMb()
+		if type(m) == "number" then totalMem = m end
+	end)
+
+	local memTags = {}
+	local tagNames = {
+		"Internal", "HttpCache", "Instances", "Signals", "LuaHeap", "Script",
+		"PhysicsCollision", "PhysicsParts", "GraphicsSolidModels",
+		"GraphicsMeshParts", "GraphicsParticles", "GraphicsParts",
+		"GraphicsSpatialHash", "GraphicsTerrain", "GraphicsTexture",
+		"GraphicsTextureCharacter", "Sounds", "StreamingSounds",
+		"TerrainVoxels", "Gui", "Animation", "Navigation", "GeometryCSG",
+	}
+	for _, tagName in ipairs(tagNames) do
+		pcall(function()
+			local enumTag = Enum.DeveloperMemoryTag[tagName]
+			if enumTag then
+				local mb = Stats:GetMemoryUsageMbForTag(enumTag)
+				if type(mb) == "number" and mb >= 5 then
+					table.insert(memTags, { name = tagName, mb = mb })
+				end
+			end
+		end)
+	end
+	table.sort(memTags, function(a, b) return a.mb > b.mb end)
+
+	-- ===== 2. BỘ ĐẾM CHI TIẾT WORKSPACE =====
+	local counts = {
+		totalInstances = 0,
+		baseParts = 0,
+		anchoredParts = 0,
+		unanchoredParts = 0,
+		castShadowParts = 0,
+		canCollideParts = 0,
+		transparentParts = 0,
+		reflectiveParts = 0,
+		meshParts = 0,
+		heavyCollisionMeshes = 0,
+		preciseRenderMeshes = 0,
+		unions = 0,
+		specialMeshes = 0,
+		decals = 0,
+		textures = 0,
+		surfaceAppearances = 0,
+		lightsTotal = 0,
+		lightsEnabled = 0,
+		shadowLights = 0,
+		pointLights = 0,
+		spotLights = 0,
+		surfaceLights = 0,
+		particlesTotal = 0,
+		particlesEnabled = 0,
+		totalParticleRate = 0,
+		beamsEnabled = 0,
+		trailsEnabled = 0,
+		fireEnabled = 0,
+		smokeEnabled = 0,
+		sparklesEnabled = 0,
+		highlightsTotal = 0,
+		highlightsEnabled = 0,
+		humanoids = 0,
+		animators = 0,
+		playingTracks = 0,
+		constraints = 0,
+		welds = 0,
+		motor6ds = 0,
+		bodyMovers = 0,
+		billboardGuis = 0,
+		surfaceGuis = 0,
+		soundsPlaying = 0,
+		soundsLooped = 0,
+		scriptsInWs = 0,
+	}
+
+	local heavyMaterials = {
+		[Enum.Material.Glass] = 0,
+		[Enum.Material.Neon] = 0,
+		[Enum.Material.ForceField] = 0,
+		[Enum.Material.Ice] = 0,
+		[Enum.Material.Metal] = 0,
+		[Enum.Material.Granite] = 0,
+		[Enum.Material.Marble] = 0,
+		[Enum.Material.CorrodedMetal] = 0,
+	}
+
+	local containerStats = {}
+	local highRateParticles = {}
+	local shadowLightList = {}
+	local highlightList = {}
+	local meshIdCounts = {}
+	local textureIdCounts = {}
+
+	local function getTopContainer(obj)
+		local cur = obj
+		while cur and cur.Parent and cur.Parent ~= workspace do
+			cur = cur.Parent
+		end
+		if cur and cur.Parent == workspace and cur ~= workspace.Terrain then
+			return cur
+		end
+		return nil
+	end
+
+	local function ensureContainer(inst)
+		local entry = containerStats[inst]
+		if not entry then
+			entry = {
+				inst = inst,
+				total = 0,
+				parts = 0,
+				unanchored = 0,
+				meshes = 0,
+				lights = 0,
+				particles = 0,
+				decalsTex = 0,
+				wsGuis = 0,
+			}
+			containerStats[inst] = entry
+		end
+		return entry
+	end
+
+	-- ===== 3. QUÉT WORKSPACE =====
+	local allObjs = workspace:GetDescendants()
+	for i = 1, #allObjs do
+		if i % 6000 == 0 then
+			task.wait()
+		end
+
+		local obj = allObjs[i]
+		if obj ~= nil then
+			pcall(function()
+				counts.totalInstances += 1
+				local top = getTopContainer(obj)
+				local cEntry = top and ensureContainer(top) or nil
+				if cEntry then
+					cEntry.total += 1
+				end
+
+				if obj:IsA("BasePart") then
+					counts.baseParts += 1
+					if cEntry then cEntry.parts += 1 end
+
+					if obj.Anchored then
+						counts.anchoredParts += 1
+					else
+						counts.unanchoredParts += 1
+						if cEntry then cEntry.unanchored += 1 end
+					end
+					if obj.CastShadow then counts.castShadowParts += 1 end
+					if obj.CanCollide then counts.canCollideParts += 1 end
+					if obj.Transparency > 0 and obj.Transparency < 1 then counts.transparentParts += 1 end
+					if obj.Reflectance > 0 then counts.reflectiveParts += 1 end
+
+					if obj.Material and heavyMaterials[obj.Material] ~= nil then
+						heavyMaterials[obj.Material] += 1
+					end
+
+					if obj:IsA("MeshPart") then
+						counts.meshParts += 1
+						if cEntry then cEntry.meshes += 1 end
+
+						local cf = obj.CollisionFidelity
+						if cf == Enum.CollisionFidelity.PreciseConvexDecomposition or cf == Enum.CollisionFidelity.Default then
+							counts.heavyCollisionMeshes += 1
+						end
+						if obj.RenderFidelity == Enum.RenderFidelity.Precise then
+							counts.preciseRenderMeshes += 1
+						end
+						if obj.MeshId and obj.MeshId ~= "" then
+							meshIdCounts[obj.MeshId] = (meshIdCounts[obj.MeshId] or 0) + 1
+						end
+						if obj.TextureID and obj.TextureID ~= "" then
+							textureIdCounts[obj.TextureID] = (textureIdCounts[obj.TextureID] or 0) + 1
+						end
+					elseif obj:IsA("UnionOperation") or obj:IsA("PartOperation") then
+						counts.unions += 1
+					end
+				elseif obj:IsA("SpecialMesh") then
+					counts.specialMeshes += 1
+					if obj.MeshId and obj.MeshId ~= "" then
+						meshIdCounts[obj.MeshId] = (meshIdCounts[obj.MeshId] or 0) + 1
+					end
+				elseif obj:IsA("Decal") then
+					counts.decals += 1
+					if cEntry then cEntry.decalsTex += 1 end
+					if obj.Texture and obj.Texture ~= "" then
+						textureIdCounts[obj.Texture] = (textureIdCounts[obj.Texture] or 0) + 1
+					end
+				elseif obj:IsA("Texture") then
+					counts.textures += 1
+					if cEntry then cEntry.decalsTex += 1 end
+					if obj.Texture and obj.Texture ~= "" then
+						textureIdCounts[obj.Texture] = (textureIdCounts[obj.Texture] or 0) + 1
+					end
+				elseif obj:IsA("SurfaceAppearance") then
+					counts.surfaceAppearances += 1
+				elseif obj:IsA("Light") then
+					counts.lightsTotal += 1
+					if obj:IsA("PointLight") then counts.pointLights += 1
+					elseif obj:IsA("SpotLight") then counts.spotLights += 1
+					elseif obj:IsA("SurfaceLight") then counts.surfaceLights += 1 end
+
+					if obj.Enabled then
+						counts.lightsEnabled += 1
+						if cEntry then cEntry.lights += 1 end
+						if obj.Shadows then
+							counts.shadowLights += 1
+							table.insert(shadowLightList, {
+								path = obj:GetFullName(),
+								class = obj.ClassName,
+								range = obj.Range or 0,
+								bright = obj.Brightness or 0,
+							})
+						end
+					end
+				elseif obj:IsA("ParticleEmitter") then
+					counts.particlesTotal += 1
+					if obj.Enabled then
+						counts.particlesEnabled += 1
+						local rate = obj.Rate or 0
+						counts.totalParticleRate += rate
+						if cEntry then cEntry.particles += 1 end
+						if rate >= 15 then
+							local lifeMax = (obj.Lifetime and obj.Lifetime.Max) or 0
+							table.insert(highRateParticles, {
+								path = obj:GetFullName(),
+								rate = rate,
+								lifeMax = lifeMax,
+							})
+						end
+					end
+				elseif obj:IsA("Beam") and obj.Enabled then
+					counts.beamsEnabled += 1
+				elseif obj:IsA("Trail") and obj.Enabled then
+					counts.trailsEnabled += 1
+				elseif obj:IsA("Fire") and obj.Enabled then
+					counts.fireEnabled += 1
+				elseif obj:IsA("Smoke") and obj.Enabled then
+					counts.smokeEnabled += 1
+				elseif obj:IsA("Sparkles") and obj.Enabled then
+					counts.sparklesEnabled += 1
+				elseif obj:IsA("Highlight") then
+					counts.highlightsTotal += 1
+					if obj.Enabled then
+						counts.highlightsEnabled += 1
+						table.insert(highlightList, obj:GetFullName())
+					end
+				elseif obj:IsA("Humanoid") then
+					counts.humanoids += 1
+				elseif obj:IsA("Animator") then
+					counts.animators += 1
+					counts.playingTracks += #obj:GetPlayingAnimationTracks()
+				elseif obj:IsA("Weld") or obj:IsA("WeldConstraint") then
+					counts.welds += 1
+				elseif obj:IsA("Motor6D") then
+					counts.motor6ds += 1
+				elseif obj:IsA("Constraint") then
+					counts.constraints += 1
+				elseif obj:IsA("BodyMover") then
+					counts.bodyMovers += 1
+				elseif obj:IsA("BillboardGui") and obj.Enabled then
+					counts.billboardGuis += 1
+					if cEntry then cEntry.wsGuis += 1 end
+				elseif obj:IsA("SurfaceGui") and obj.Enabled then
+					counts.surfaceGuis += 1
+					if cEntry then cEntry.wsGuis += 1 end
+				elseif obj:IsA("Sound") then
+					if obj.IsPlaying then counts.soundsPlaying += 1 end
+					if obj.Looped then counts.soundsLooped += 1 end
+				elseif obj:IsA("Script") or obj:IsA("LocalScript") or obj:IsA("ModuleScript") then
+					counts.scriptsInWs += 1
+				end
+			end)
+		end
+	end
+
+	-- ===== 4. QUÉT LIGHTING & TERRAIN =====
+	local techName = "N/A"
+	pcall(function() techName = tostring(Lighting.Technology) end)
+	local lightingEffects = {}
+	local activePostEffects = 0
+	for _, eff in ipairs(Lighting:GetChildren()) do
+		if eff:IsA("PostEffect") then
+			if eff.Enabled then
+				activePostEffects += 1
+				table.insert(lightingEffects, eff.ClassName .. " (" .. eff.Name .. ") [BẬT]")
+			else
+				table.insert(lightingEffects, eff.ClassName .. " (" .. eff.Name .. ") [tắt]")
+			end
+		elseif eff:IsA("Atmosphere") or eff:IsA("Clouds") then
+			table.insert(lightingEffects, eff.ClassName .. " (" .. eff.Name .. ")")
+		end
+	end
+
+	local terrainInfo = {}
+	pcall(function()
+		local t = workspace.Terrain
+		if t then
+			table.insert(terrainInfo, string.format("WaterWaveSize=%.2f | WaveSpeed=%.1f | Reflect=%.2f | Trans=%.2f",
+				t.WaterWaveSize or 0, t.WaterWaveSpeed or 0, t.WaterReflectance or 0, t.WaterTransparency or 0))
+			table.insert(terrainInfo, "Decoration (cỏ 3D)=" .. tostring(t.Decoration))
+		end
+	end)
+
+	-- ===== 5. QUÉT PLAYERGUI =====
+	local guiStats = {
+		screenGuis = 0,
+		enabledScreenGuis = 0,
+		guiObjects = 0,
+		images = 0,
+		viewportFrames = 0,
+		scrollingFrames = 0,
+	}
+	pcall(function()
+		local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then
+			for _, sg in ipairs(pg:GetChildren()) do
+				if sg:IsA("ScreenGui") then
+					guiStats.screenGuis += 1
+					if sg.Enabled then guiStats.enabledScreenGuis += 1 end
+				end
+			end
+			for _, obj in ipairs(pg:GetDescendants()) do
+				if obj:IsA("GuiObject") then
+					guiStats.guiObjects += 1
+					if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+						guiStats.images += 1
+					elseif obj:IsA("ViewportFrame") then
+						guiStats.viewportFrames += 1
+					elseif obj:IsA("ScrollingFrame") then
+						guiStats.scrollingFrames += 1
+					end
+				end
+			end
+		end
+	end)
+
+	-- ===== 6. CHẤM ĐIỂM NGUYÊN NHÂN GÂY LAG CHÍNH =====
+	local causes = {}
+	local function evalCause(score, level, title, detail)
+		if score > 0 then
+			table.insert(causes, { score = score, level = level, title = title, detail = detail })
+		end
+	end
+
+	if counts.baseParts >= 25000 then
+		evalCause(10, "RẤT NẶNG", "Quá nhiều BasePart", counts.baseParts .. " part")
+	elseif counts.baseParts >= 10000 then
+		evalCause(7, "NẶNG", "Nhiều BasePart", counts.baseParts .. " part")
+	end
+	if counts.unanchoredParts >= 1200 then
+		evalCause(10, "RẤT NẶNG", "Quá nhiều Part Unanchored (lag vật lý)", counts.unanchoredParts .. " part")
+	elseif counts.unanchoredParts >= 400 then
+		evalCause(7, "NẶNG", "Nhiều Part Unanchored", counts.unanchoredParts .. " part")
+	end
+	if counts.castShadowParts >= 15000 and Lighting.GlobalShadows then
+		evalCause(9, "RẤT NẶNG", "Quá nhiều Part đổ bóng (CastShadow + GlobalShadows)", counts.castShadowParts .. " part")
+	elseif counts.castShadowParts >= 6000 and Lighting.GlobalShadows then
+		evalCause(6, "NẶNG", "Nhiều Part đổ bóng", counts.castShadowParts .. " part")
+	end
+	if counts.shadowLights >= 25 then
+		evalCause(9, "RẤT NẶNG", "Quá nhiều đèn bật Shadows", counts.shadowLights .. " đèn")
+	elseif counts.shadowLights >= 8 then
+		evalCause(6, "NẶNG", "Nhiều đèn bật Shadows", counts.shadowLights .. " đèn")
+	end
+	if counts.particlesEnabled >= 150 or counts.totalParticleRate >= 2500 then
+		evalCause(10, "RẤT NẶNG", "ParticleEmitter cực nặng", counts.particlesEnabled .. " bật, tổng Rate " .. math.floor(counts.totalParticleRate))
+	elseif counts.particlesEnabled >= 50 or counts.totalParticleRate >= 800 then
+		evalCause(7, "NẶNG", "ParticleEmitter nhiều", counts.particlesEnabled .. " bật, tổng Rate " .. math.floor(counts.totalParticleRate))
+	end
+	if counts.transparentParts >= 2500 then
+		evalCause(8, "RẤT NẶNG", "Quá nhiều Part trong suốt (GPU overdraw)", counts.transparentParts .. " part")
+	elseif counts.transparentParts >= 1000 then
+		evalCause(5, "TRUNG BÌNH", "Nhiều Part trong suốt", counts.transparentParts .. " part")
+	end
+	if counts.heavyCollisionMeshes >= 1000 then
+		evalCause(8, "RẤT NẶNG", "MeshPart Collision nặng (Default/Precise)", counts.heavyCollisionMeshes .. " mesh")
+	elseif counts.heavyCollisionMeshes >= 400 then
+		evalCause(5, "TRUNG BÌNH", "MeshPart Collision nặng", counts.heavyCollisionMeshes .. " mesh")
+	end
+	if counts.unions >= 800 then
+		evalCause(8, "RẤT NẶNG", "Quá nhiều UnionOperation (CSG)", counts.unions .. " union")
+	elseif counts.unions >= 300 then
+		evalCause(5, "TRUNG BÌNH", "Nhiều UnionOperation", counts.unions .. " union")
+	end
+	if counts.highlightsEnabled >= 12 then
+		evalCause(8, "RẤT NẶNG", "Quá nhiều Highlight đang bật", counts.highlightsEnabled .. " Highlight")
+	elseif counts.highlightsEnabled >= 5 then
+		evalCause(5, "TRUNG BÌNH", "Nhiều Highlight đang bật", counts.highlightsEnabled .. " Highlight")
+	end
+	if counts.billboardGuis + counts.surfaceGuis >= 200 then
+		evalCause(8, "RẤT NẶNG", "Quá nhiều BillboardGui/SurfaceGui trong Workspace", (counts.billboardGuis + counts.surfaceGuis) .. " GUI")
+	elseif counts.billboardGuis + counts.surfaceGuis >= 80 then
+		evalCause(5, "TRUNG BÌNH", "Nhiều BillboardGui/SurfaceGui trong Workspace", (counts.billboardGuis + counts.surfaceGuis) .. " GUI")
+	end
+	if counts.decals + counts.textures >= 4000 then
+		evalCause(7, "NẶNG", "Quá nhiều Decal/Texture", (counts.decals + counts.textures) .. " cái")
+	elseif counts.decals + counts.textures >= 1500 then
+		evalCause(4, "TRUNG BÌNH", "Nhiều Decal/Texture", (counts.decals + counts.textures) .. " cái")
+	end
+	if counts.humanoids >= 40 then
+		evalCause(7, "NẶNG", "Quá nhiều Humanoid (NPC/Player)", counts.humanoids .. " Humanoid, " .. counts.playingTracks .. " animation đang chạy")
+	elseif counts.humanoids >= 20 then
+		evalCause(4, "TRUNG BÌNH", "Nhiều Humanoid", counts.humanoids .. " Humanoid")
+	end
+	if activePostEffects >= 3 then
+		evalCause(6, "NẶNG", "Nhiều PostEffect trong Lighting đang bật", activePostEffects .. " hiệu ứng")
+	elseif activePostEffects >= 1 then
+		evalCause(3, "TRUNG BÌNH", "Có PostEffect trong Lighting đang bật", activePostEffects .. " hiệu ứng")
+	end
+	if guiStats.viewportFrames >= 5 then
+		evalCause(7, "NẶNG", "Nhiều ViewportFrame trong PlayerGui", guiStats.viewportFrames .. " ViewportFrame")
+	end
+	if totalMem >= 1200 then
+		evalCause(9, "RẤT NẶNG", "RAM sử dụng rất cao", string.format("%.1f MB", totalMem))
+	elseif totalMem >= 800 then
+		evalCause(6, "NẶNG", "RAM sử dụng cao", string.format("%.1f MB", totalMem))
+	end
+
+	table.sort(causes, function(a, b) return a.score > b.score end)
+
+	-- ===== 7. SẮP XẾP CÁC BẢNG TOP =====
+	local cArr = {}
+	for _, v in pairs(containerStats) do
+		table.insert(cArr, v)
+	end
+
+	local function makeSortedCopy(arr, key)
+		local copy = {}
+		for _, v in ipairs(arr) do
+			if (v[key] or 0) > 0 then
+				table.insert(copy, v)
+			end
+		end
+		table.sort(copy, function(a, b) return a[key] > b[key] end)
+		return copy
+	end
+
+	local topTotal = makeSortedCopy(cArr, "total")
+	local topUnanchored = makeSortedCopy(cArr, "unanchored")
+	local topWsGuis = makeSortedCopy(cArr, "wsGuis")
+	local topDecalsTex = makeSortedCopy(cArr, "decalsTex")
+
+	table.sort(highRateParticles, function(a, b) return a.rate > b.rate end)
+	table.sort(shadowLightList, function(a, b) return a.range > b.range end)
+
+	local topMeshes = {}
+	for id, cnt in pairs(meshIdCounts) do
+		if cnt >= 15 then table.insert(topMeshes, { id = id, cnt = cnt }) end
+	end
+	table.sort(topMeshes, function(a, b) return a.cnt > b.cnt end)
+
+	local topTextures = {}
+	for id, cnt in pairs(textureIdCounts) do
+		if cnt >= 20 then table.insert(topTextures, { id = id, cnt = cnt }) end
+	end
+	table.sort(topTextures, function(a, b) return a.cnt > b.cnt end)
+
+	-- ===== 8. XUẤT BÁO CÁO CHI TIẾT =====
+	local out = {}
+	local function add(s) table.insert(out, s) end
+
+	add("================================================")
+	add("   BÁO CÁO PHÂN TÍCH LAG CHI TIẾT (DELTA)")
+	add("================================================")
+	add(string.format("PlaceId: %s | Players: %d | JobId: %s", tostring(game.PlaceId), #Players:GetPlayers(), tostring(game.JobId)))
+	add(string.format("FPS: %d | FrameTime: avg %.1fms (min %.1f / max %.1f)", fps, avgMs, minMs, maxMs))
+	add(string.format("Ping: %s | Tổng RAM: %.1f MB", ping, totalMem))
+
+	add("\n--- [1] XẾP HẠNG NGUYÊN NHÂN GÂY LAG CHÍNH ---")
+	if #causes == 0 then
+		add("Không phát hiện hạng mục nào vượt ngưỡng bất thường (lag có thể do script vòng lặp ẩn, mạng hoặc thiết bị).")
+	else
+		for i, c in ipairs(causes) do
+			add(string.format("%d. [%s] %s -> %s", i, c.level, c.title, c.detail))
+		end
+	end
+
+	if #memTags > 0 then
+		add("\n--- [2] RAM THEO TỪNG NHÓM (>= 5 MB) ---")
+		for i = 1, math.min(12, #memTags) do
+			add(string.format("- %s: %.1f MB", memTags[i].name, memTags[i].mb))
+		end
+	end
+
+	add("\n--- [3] THỐNG KÊ CHI TIẾT WORKSPACE ---")
+	add("Tổng Instances: " .. counts.totalInstances)
+	add(string.format("BasePart: %d (Anchored: %d | Unanchored: %d)", counts.baseParts, counts.anchoredParts, counts.unanchoredParts))
+	add(string.format("Thuộc tính nặng: CastShadow=%d | CanCollide=%d | Trong suốt=%d | Reflectance=%d",
+		counts.castShadowParts, counts.canCollideParts, counts.transparentParts, counts.reflectiveParts))
+	add(string.format("MeshPart: %d (Collision Default/Precise: %d | Render Precise: %d)",
+		counts.meshParts, counts.heavyCollisionMeshes, counts.preciseRenderMeshes))
+	add(string.format("Union/PartOperation: %d | SpecialMesh: %d", counts.unions, counts.specialMeshes))
+	add(string.format("Decal: %d | Texture: %d | SurfaceAppearance: %d", counts.decals, counts.textures, counts.surfaceAppearances))
+	add(string.format("Đèn: %d (Đang bật: %d | Bật Shadows: %d | Point:%d Spot:%d Surface:%d)",
+		counts.lightsTotal, counts.lightsEnabled, counts.shadowLights, counts.pointLights, counts.spotLights, counts.surfaceLights))
+	add(string.format("ParticleEmitter: %d (Đang bật: %d | Tổng Rate: %.0f)",
+		counts.particlesTotal, counts.particlesEnabled, counts.totalParticleRate))
+	add(string.format("Beam: %d | Trail: %d | Fire: %d | Smoke: %d | Sparkles: %d",
+		counts.beamsEnabled, counts.trailsEnabled, counts.fireEnabled, counts.smokeEnabled, counts.sparklesEnabled))
+	add(string.format("Highlight: %d (Đang bật: %d)", counts.highlightsTotal, counts.highlightsEnabled))
+	add(string.format("Humanoid: %d | Animator: %d | AnimationTrack đang chạy: %d",
+		counts.humanoids, counts.animators, counts.playingTracks))
+	add(string.format("Constraint: %d | Weld/WeldConstraint: %d | Motor6D: %d | BodyMover: %d",
+		counts.constraints, counts.welds, counts.motor6ds, counts.bodyMovers))
+	add(string.format("BillboardGui bật: %d | SurfaceGui bật: %d", counts.billboardGuis, counts.surfaceGuis))
+	add(string.format("Sound đang phát: %d | Sound Looped: %d | Script trong Workspace: %d",
+		counts.soundsPlaying, counts.soundsLooped, counts.scriptsInWs))
+
+	local matLine = {}
+	for mat, cnt in pairs(heavyMaterials) do
+		if cnt > 0 then table.insert(matLine, mat.Name .. "=" .. cnt) end
+	end
+	table.sort(matLine)
+	add("Materials nặng GPU: " .. (#matLine > 0 and table.concat(matLine, ", ") or "(Không có)"))
+
+	add("\n--- [4] LIGHTING & TERRAIN ---")
+	add(string.format("Technology: %s | GlobalShadows: %s | FogEnd: %.0f",
+		techName, tostring(Lighting.GlobalShadows), Lighting.FogEnd or 0))
+	add("Lighting Effects: " .. (#lightingEffects > 0 and table.concat(lightingEffects, ", ") or "(Không có)"))
+	add("Terrain: " .. (#terrainInfo > 0 and table.concat(terrainInfo, " | ") or "N/A"))
+
+	add("\n--- [5] PLAYERGUI (CLIENT) ---")
+	add(string.format("ScreenGui: %d (Đang bật: %d) | GuiObject: %d | Image: %d | ViewportFrame: %d | ScrollingFrame: %d",
+		guiStats.screenGuis, guiStats.enabledScreenGuis, guiStats.guiObjects, guiStats.images, guiStats.viewportFrames, guiStats.scrollingFrames))
+
+	add("\n--- [6] TOP " .. TOP_LIMIT .. " MODEL / FOLDER NẶNG NHẤT ---")
+	for i = 1, math.min(TOP_LIMIT, #topTotal) do
+		local e = topTotal[i]
+		local name = (e.inst and e.inst.Parent) and e.inst:GetFullName() or "(đã xóa)"
+		add(string.format("%d. %s -> %d obj (Part:%d | Unanch:%d | Mesh:%d | Light:%d | Particle:%d)",
+			i, name, e.total, e.parts, e.unanchored, e.meshes, e.lights, e.particles))
+	end
+
+	if #topUnanchored > 0 then
+		add("\n--- [7] TOP " .. TOP_SUB .. " MODEL NHIỀU PART UNANCHORED NHẤT ---")
+		for i = 1, math.min(TOP_SUB, #topUnanchored) do
+			local e = topUnanchored[i]
+			local name = (e.inst and e.inst.Parent) and e.inst:GetFullName() or "(đã xóa)"
+			add(string.format("%d. %s -> %d unanchored", i, name, e.unanchored))
+		end
+	end
+
+	if #topWsGuis > 0 then
+		add("\n--- [8] TOP " .. TOP_SUB .. " MODEL NHIỀU BILLBOARD/SURFACEGUI NHẤT ---")
+		for i = 1, math.min(TOP_SUB, #topWsGuis) do
+			local e = topWsGuis[i]
+			local name = (e.inst and e.inst.Parent) and e.inst:GetFullName() or "(đã xóa)"
+			add(string.format("%d. %s -> %d GUI", i, name, e.wsGuis))
+		end
+	end
+
+	if #topDecalsTex > 0 then
+		add("\n--- [9] TOP " .. TOP_SUB .. " MODEL NHIỀU DECAL/TEXTURE NHẤT ---")
+		for i = 1, math.min(TOP_SUB, #topDecalsTex) do
+			local e = topDecalsTex[i]
+			local name = (e.inst and e.inst.Parent) and e.inst:GetFullName() or "(đã xóa)"
+			add(string.format("%d. %s -> %d decal/texture", i, name, e.decalsTex))
+		end
+	end
+
+	if #highRateParticles > 0 then
+		add("\n--- [10] TOP " .. TOP_LIMIT .. " PARTICLE RATE CAO (>= 15) ---")
+		for i = 1, math.min(TOP_LIMIT, #highRateParticles) do
+			local p = highRateParticles[i]
+			add(string.format("%d. [Rate %.0f | LifeMax %.1fs] %s", i, p.rate, p.lifeMax, p.path))
+		end
+	end
+
+	if #shadowLightList > 0 then
+		add("\n--- [11] TOP " .. TOP_SUB .. " ĐÈN BẬT SHADOWS (theo Range) ---")
+		for i = 1, math.min(TOP_SUB, #shadowLightList) do
+			local l = shadowLightList[i]
+			add(string.format("%d. [%s | Range %.0f | Bright %.1f] %s", i, l.class, l.range, l.bright, l.path))
+		end
+	end
+
+	if #highlightList > 0 then
+		add("\n--- [12] DANH SÁCH HIGHLIGHT ĐANG BẬT (tối đa " .. TOP_SUB .. ") ---")
+		for i = 1, math.min(TOP_SUB, #highlightList) do
+			add(string.format("%d. %s", i, highlightList[i]))
+		end
+	end
+
+	if #topMeshes > 0 then
+		add("\n--- [13] MESHID LẶP LẠI NHIỀU NHẤT (>= 15) ---")
+		for i = 1, math.min(TOP_SUB, #topMeshes) do
+			add(string.format("%d. x%d -> %s", i, topMeshes[i].cnt, topMeshes[i].id))
+		end
+	end
+
+	if #topTextures > 0 then
+		add("\n--- [14] TEXTUREID LẶP LẠI NHIỀU NHẤT (>= 20) ---")
+		for i = 1, math.min(TOP_SUB, #topTextures) do
+			add(string.format("%d. x%d -> %s", i, topTextures[i].cnt, topTextures[i].id))
+		end
+	end
+
+	add("================================================")
+
+	-- ===== 9. IN & TỰ ĐỘNG COPY VÀO ĐIỆN THOẠI =====
+	local text = table.concat(out, "\n")
+	print(text)
+
+	local copied = false
+	if typeof(setclipboard) == "function" then
+		copied = pcall(setclipboard, text)
+	end
+	if not copied and typeof(toclipboard) == "function" then
+		copied = pcall(toclipboard, text)
+	end
+	if not copied and typeof(set_clipboard) == "function" then
+		copied = pcall(set_clipboard, text)
+	end
+
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = copied and "Đã sao chép!" or "Không copy tự động được",
+			Text = copied and "Đã lưu báo cáo lag chi tiết vào bộ nhớ tạm." or "Delta trên máy này không hỗ trợ tự copy.",
+			Duration = 4,
+		})
+	end)
+end, function(err)
+	return debug.traceback(tostring(err), 2)
+end)
+
+if not ok then
+	warn("LOI CHI TIET:\n" .. tostring(fatalErr))
+	pcall(function()
+		if typeof(setclipboard) == "function" then
+			setclipboard(tostring(fatalErr))
+		end
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "Script gặp lỗi",
+			Text = "Đã copy dòng lỗi vào bộ nhớ tạm.",
+			Duration = 5,
+		})
+	end)
+end
